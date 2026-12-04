@@ -49,3 +49,12 @@ Standalone **FastAPI + PyTorch (MTCNN + FaceNet) + Typesense** backend service f
 - `GET /api/employees/list` — List registered employees
 - `DELETE /api/employees/{emp_id}` — Remove employee (retains attendance history)
 - `WS /ws/attendance` — Live dashboard updates
+
+## Project Documentation
+- [`PRD.md`](./PRD.md) — Product requirements
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — System & Typesense architecture
+- [`DATABASE_SCHEMA.md`](./DATABASE_SCHEMA.md) — MySQL & Typesense collection schemas
+- [`API_DOCUMENTATION.md`](./API_DOCUMENTATION.md) — REST & WebSocket specifications
+- [`TECH_STACK.md`](./TECH_STACK.md) — Backend, DB & AI stack
+- [`TASKS.md`](./TASKS.md) — Completed milestones & roadmap
+- [`ACCEPTANCE_CRITERIA.md`](./ACCEPTANCE_CRITERIA.md) — Definition of done
