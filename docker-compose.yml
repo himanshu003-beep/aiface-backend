@@ -1,0 +1,30 @@
+services:
+  attendance_mysql:
+    image: mysql:8.0
+    container_name: attendance_mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${DB_NAME:-Ai_attendance}
+      MYSQL_USER: ${DB_USER:-ai_attendance}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    volumes:
+      - mysql_storage:/var/lib/mysql
+
+  attendance_typesense:
+    image: typesense/typesense:27.1
+    container_name: attendance_typesense
+    restart: unless-stopped
+    environment:
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:?Set TYPESENSE_API_KEY in .env}
+      TYPESENSE_DATA_DIR: /data
+    ports:
+      - "${TYPESENSE_PORT:-8109}:8108"
+    volumes:
+      - typesense_storage:/data
+
+volumes:
+  mysql_storage:
+  typesense_storage:

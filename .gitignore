@@ -1,0 +1,28 @@
+# Secret & local runtime environment
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+.venv*/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated media, captures & local backups
+captures/
+employee_photos/
+backups/
+*.backup
+*.sql
+*.dump
+*.log
+*.pid
+
+# Editor & OS metadata
+.vscode/
+.idea/
+.DS_Store
