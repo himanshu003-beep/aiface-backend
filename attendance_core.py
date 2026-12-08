@@ -20,11 +20,25 @@ from PIL import Image
 from pymysql.cursors import DictCursor
 
 if __package__:
+    from .liveness import (
+        LivenessEvaluation,
+        LivenessStatus,
+        MiniFASNetOnnxEngine,
+        TemporalLivenessAnalyzer,
+        load_liveness_config,
+    )
     from .typesense_vector_store import (
         TYPESENSE_VECTOR_STORE,
         TypesenseVectorStoreError,
     )
 else:
+    from liveness import (
+        LivenessEvaluation,
+        LivenessStatus,
+        MiniFASNetOnnxEngine,
+        TemporalLivenessAnalyzer,
+        load_liveness_config,
+    )
     from typesense_vector_store import (
         TYPESENSE_VECTOR_STORE,
         TypesenseVectorStoreError,
@@ -269,6 +283,102 @@ REGISTERED_USERS: Dict[str, Dict[str, Any]] = {}
 attendance_records: List[Dict[str, Any]] = []
 
 ATTENDANCE_PUNCH_COOLDOWN: Dict[str, float] = {}
+
+LIVENESS_CONFIG = load_liveness_config(BASE_DIR)
+LIVENESS_ENGINE = MiniFASNetOnnxEngine(LIVENESS_CONFIG)
+LIVENESS_ANALYZER = TemporalLivenessAnalyzer(LIVENESS_ENGINE, LIVENESS_CONFIG)
+
+RECENT_SECURITY_EVENTS: List[Dict[str, Any]] = []
+SECURITY_EVENT_COOLDOWN: Dict[str, float] = {}
+SECURITY_EVENT_LOCK = threading.Lock()
+
+
+def _detect_face_box_for_liveness(bgr_image: np.ndarray) -> Optional[List[float]]:
+    """Locate largest face bounding box for uncropped raw images via MTCNN."""
+    if bgr_image is None or bgr_image.size == 0:
+        return None
+    rgb_img = Image.fromarray(cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB))
+    with GPU_MODEL_LOCK:
+        boxes, _ = mtcnn_aligner.detect(rgb_img)
+    if boxes is None or len(boxes) == 0:
+        return None
+    primary = max(boxes, key=lambda b: max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1])))
+    return [float(v) for v in primary]
+
+
+def evaluate_liveness_sequence_sync(
+    frame_bytes_list: List[bytes],
+    *,
+    is_context_crop: bool = False,
+    sequence_started_at: Optional[float] = None,
+) -> LivenessEvaluation:
+    """Evaluate a multi-frame video sequence synchronously on CPU ONNXRuntime."""
+    detector_fn = None if is_context_crop else _detect_face_box_for_liveness
+    return LIVENESS_ANALYZER.evaluate_jpeg_sequence(
+        frame_bytes_list,
+        is_context_crop=is_context_crop,
+        sequence_started_at=sequence_started_at,
+        face_box_detector=detector_fn,
+    )
+
+
+def log_security_event(
+    camera_id: str,
+    track_id: str,
+    event_type: str,
+    model_version: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Persist security metadata (no raw frames/biometrics) with per-track deduplication."""
+    clean_cam = str(camera_id or "UNKNOWN_CAM")[:50]
+    clean_track = str(track_id or "unknown_track")[:64]
+    clean_type = str(event_type or "liveness_uncertain")[:50]
+    clean_ver = str(model_version or LIVENESS_CONFIG.model_version)[:100]
+
+    now_ts = time.time()
+    dedup_key = f"{clean_cam}:{clean_track}:{clean_type}"
+    with SECURITY_EVENT_LOCK:
+        last_ts = SECURITY_EVENT_COOLDOWN.get(dedup_key, 0.0)
+        if now_ts - last_ts < LIVENESS_CONFIG.spoof_cooldown_seconds:
+            return None
+        SECURITY_EVENT_COOLDOWN[dedup_key] = now_ts
+
+    created_ist = format_timestamp(get_current_ist())
+    event_row: Dict[str, Any] = {
+        "id": None,
+        "camera_id": clean_cam,
+        "track_id": clean_track,
+        "event_type": clean_type,
+        "model_version": clean_ver,
+        "created_at": created_ist,
+    }
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO security_events (camera_id, track_id, event_type, model_version)
+                   VALUES (%s, %s, %s, %s)""",
+                (clean_cam, clean_track, clean_type, clean_ver),
+            )
+            event_row["id"] = cur.lastrowid
+    except Exception as exc:
+        print(f"[SECURITY EVENT DB ERROR] -> {exc}")
+    finally:
+        if conn:
+            conn.close()
+
+    with SECURITY_EVENT_LOCK:
+        RECENT_SECURITY_EVENTS.insert(0, event_row)
+        del RECENT_SECURITY_EVENTS[LIVENESS_CONFIG.max_events_history :]
+
+    return event_row
+
+
+def get_recent_security_events(limit: int = 50) -> List[Dict[str, Any]]:
+    capped = max(1, min(LIVENESS_CONFIG.max_events_history, int(limit)))
+    with SECURITY_EVENT_LOCK:
+        return list(RECENT_SECURITY_EVENTS[:capped])
 
 
 def sync_typesense_index() -> Dict[str, Any]:
@@ -537,6 +647,30 @@ def init_db_and_load_state():
 
             """)
 
+            cur.execute("""
+
+                CREATE TABLE IF NOT EXISTS security_events (
+
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+
+                    camera_id VARCHAR(50) NOT NULL,
+
+                    track_id VARCHAR(64) NOT NULL,
+
+                    event_type VARCHAR(50) NOT NULL,
+
+                    model_version VARCHAR(100) NOT NULL DEFAULT '',
+
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                    INDEX idx_security_created (created_at),
+
+                    INDEX idx_security_type (event_type, created_at)
+
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+            """)
+
             cur.execute("SELECT emp_id, name, photo_url, latest_live_photo, latest_live_timestamp, embedding_json FROM employees")
             emp_rows = cur.fetchall()
 
@@ -569,6 +703,24 @@ def init_db_and_load_state():
             rows = cur.fetchall()
             attendance_records = list(rows) if rows else []
             print(f"[*] Restored {len(attendance_records)} attendance logs from database.")
+
+            cur.execute("""
+
+                SELECT id, camera_id, track_id, event_type, model_version,
+
+                       DATE_FORMAT(created_at, %s) AS created_at
+
+                FROM security_events ORDER BY id DESC LIMIT 100
+
+            """, ("%Y-%m-%d %H:%i:%s",))
+            sec_rows = cur.fetchall() or []
+            with SECURITY_EVENT_LOCK:
+                RECENT_SECURITY_EVENTS.clear()
+                RECENT_SECURITY_EVENTS.extend(list(sec_rows))
+            print(
+                f"[*] Liveness engine ready={LIVENESS_ENGINE.is_available} "
+                f"(model={LIVENESS_CONFIG.model_version}) | Restored {len(RECENT_SECURITY_EVENTS)} security events."
+            )
     except Exception as e:
         print(f"[DB INIT ERROR] -> {traceback.format_exc()}")
     finally:

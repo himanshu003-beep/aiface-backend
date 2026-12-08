@@ -8,7 +8,7 @@ import socket
 import time
 import traceback
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
 import cv2
@@ -28,7 +28,10 @@ if __package__:
         DASHBOARD_REFRESH_INTERVAL,
         EMPLOYEE_PHOTOS_DIR,
         IST,
+        LIVENESS_CONFIG,
+        LIVENESS_ENGINE,
         LIVE_PUNCHES_DIR,
+        LivenessStatus,
         MIN_REG_SHARPNESS,
         RECOGNITION_THRESHOLD,
         REGISTERED_USERS,
@@ -38,14 +41,17 @@ if __package__:
         attendance_records,
         calculate_duration,
         clear_unknown_visitors_in_typesense,
+        evaluate_liveness_sequence_sync,
         extract_canonical_face_embedding_sync,
         format_timestamp,
         get_current_ist,
         get_db_connection,
+        get_recent_security_events,
         identify_face_strict,
         identify_face_with_engine,
         inspect_registration_face_sync,
         l2_normalize,
+        log_security_event,
         parse_stored_embeddings,
         remove_employee_from_typesense,
         record_attendance_strict,
@@ -62,7 +68,10 @@ else:
         DASHBOARD_REFRESH_INTERVAL,
         EMPLOYEE_PHOTOS_DIR,
         IST,
+        LIVENESS_CONFIG,
+        LIVENESS_ENGINE,
         LIVE_PUNCHES_DIR,
+        LivenessStatus,
         MIN_REG_SHARPNESS,
         RECOGNITION_THRESHOLD,
         REGISTERED_USERS,
@@ -72,14 +81,17 @@ else:
         attendance_records,
         calculate_duration,
         clear_unknown_visitors_in_typesense,
+        evaluate_liveness_sequence_sync,
         extract_canonical_face_embedding_sync,
         format_timestamp,
         get_current_ist,
         get_db_connection,
+        get_recent_security_events,
         identify_face_strict,
         identify_face_with_engine,
         inspect_registration_face_sync,
         l2_normalize,
+        log_security_event,
         parse_stored_embeddings,
         remove_employee_from_typesense,
         record_attendance_strict,
@@ -217,6 +229,7 @@ def _serialize_active_stream_cameras() -> List[dict]:
                 "updated_at_ts": info.get("updated_at_ts", 0.0),
                 "age_seconds": age,
                 "active": age <= 8.0,
+                "track_states": info.get("track_states", []),
             }
         )
     return cameras
@@ -228,6 +241,7 @@ async def ingest_live_stream_frame(
     camera_id: str = Form(...),
     camera_type: str = Form(...),
     mode_info: str = Form(""),
+    track_states: str = Form("[]"),
 ):
     global _LAST_STREAM_HEARTBEAT_TS
     clean_cam = re.sub(r"[^A-Za-z0-9_-]", "", camera_id.strip().upper())[:40]
@@ -237,6 +251,27 @@ async def ingest_live_stream_frame(
     if not frame_bytes or len(frame_bytes) > 512 * 1024:
         raise HTTPException(status_code=400, detail="Invalid preview frame payload.")
 
+    parsed_tracks: List[dict] = []
+    try:
+        raw_tracks = json.loads(track_states)
+        if isinstance(raw_tracks, list):
+            for item in raw_tracks[:10]:
+                if isinstance(item, dict) and item.get("track_id"):
+                    parsed_tracks.append(
+                        {
+                            "track_id": str(item.get("track_id", ""))[:40],
+                            "liveness_status": str(
+                                item.get("liveness_status", "PROCESSING")
+                            )[:30],
+                            "frames_collected": int(item.get("frames_collected", 0)),
+                            "min_frames": int(
+                                item.get("min_frames", LIVENESS_CONFIG.min_frames)
+                            ),
+                        }
+                    )
+    except (ValueError, TypeError):
+        parsed_tracks = []
+
     now_ts = time.time()
     now_ist_str = format_timestamp(get_current_ist())
     LIVE_CAMERA_FRAMES[clean_cam] = {
@@ -245,6 +280,7 @@ async def ingest_live_stream_frame(
         "mode_info": mode_info.strip()[:80],
         "updated_at_ts": now_ts,
         "updated_at_ist": now_ist_str,
+        "track_states": parsed_tracks,
     }
 
     if now_ts - _LAST_STREAM_HEARTBEAT_TS >= 0.8:
@@ -255,6 +291,7 @@ async def ingest_live_stream_frame(
                 "cameras": _serialize_active_stream_cameras(),
                 "event_time_ist": now_ist_str,
                 "vector_store": TYPESENSE_VECTOR_STORE.status(),
+                "liveness": LIVENESS_ENGINE.status(),
             }
         )
     return {"status": "ok", "camera_id": clean_cam, "updated_at_ist": now_ist_str}
@@ -285,7 +322,44 @@ async def get_live_stream_status():
         "cameras": _serialize_active_stream_cameras(),
         "recent_detections": RECENT_CAMERA_DETECTIONS[:10],
         "vector_store": TYPESENSE_VECTOR_STORE.status(),
+        "liveness": LIVENESS_ENGINE.status(),
         "recognition_threshold": RECOGNITION_THRESHOLD,
+        "server_time_ist": format_timestamp(get_current_ist()),
+    }
+
+
+@app.get("/api/liveness/status")
+async def get_liveness_status():
+    """Report ONNX liveness model availability, configuration, and security history count."""
+    return {
+        "engine": LIVENESS_ENGINE.status(),
+        "config": {
+            "model_version": LIVENESS_CONFIG.model_version,
+            "model_license": LIVENESS_CONFIG.model_license,
+            "crop_scale": LIVENESS_CONFIG.crop_scale,
+            "input_size": [LIVENESS_CONFIG.input_width, LIVENESS_CONFIG.input_height],
+            "min_frames": LIVENESS_CONFIG.min_frames,
+            "max_frames": LIVENESS_CONFIG.max_frames,
+            "max_sequence_age_seconds": LIVENESS_CONFIG.max_sequence_age_seconds,
+            "live_threshold": LIVENESS_CONFIG.live_threshold,
+            "spoof_threshold": LIVENESS_CONFIG.spoof_threshold,
+            "min_frame_sharpness": LIVENESS_CONFIG.min_frame_sharpness,
+        },
+        "recent_events_count": len(
+            get_recent_security_events(LIVENESS_CONFIG.max_events_history)
+        ),
+        "server_time_ist": format_timestamp(get_current_ist()),
+    }
+
+
+@app.get("/api/liveness/events")
+async def get_liveness_events(limit: int = 50):
+    """Return recent security event metadata without exposing raw images or biometrics."""
+    events = get_recent_security_events(limit)
+    return {
+        "events": events,
+        "count": len(events),
+        "model_version": LIVENESS_CONFIG.model_version,
         "server_time_ist": format_timestamp(get_current_ist()),
     }
 
@@ -470,6 +544,7 @@ async def health_check():
         "service": "aiface-backend",
         "database": "connected" if db_ok else f"error: {db_error}",
         "vector_store": TYPESENSE_VECTOR_STORE.status(),
+        "liveness": LIVENESS_ENGINE.status(),
         "recognition_threshold": RECOGNITION_THRESHOLD,
         "registered_employees": len(REGISTERED_USERS),
         "attendance_logs_cached": len(attendance_records),
@@ -821,24 +896,182 @@ async def process_attendance(
     camera_id: str = Form(...),
     camera_type: str = Form(...),
     is_clear: str = Form("true"),
+    frames: Optional[List[UploadFile]] = File(default=None),
+    track_id: str = Form("face_001"),
+    context_cropped: str = Form("false"),
+    sequence_started_at: str = Form(""),
 ):
     try:
-        image_bytes = await file.read()
+        clean_cam = re.sub(r"[^A-Za-z0-9_-]", "", camera_id.strip().upper())[:40] or "SYSTEM_CAM"
+        clean_cam_type = camera_type.strip().upper()[:20] or "LOGIN"
+        clean_track = re.sub(r"[^A-Za-z0-9_-]", "", track_id.strip())[:40] or "face_001"
         clear_capture = is_clear.strip().lower() != "false"
+        is_ctx_crop = context_cropped.strip().lower() == "true"
 
-        try:
-            embedding, _ = await asyncio.to_thread(extract_canonical_face_embedding_sync, image_bytes, False)
-        except ValueError:
-            return {"status": "invalid_image", "user_id": None, "similarity_score": 0.0}
+        started_ts: Optional[float] = None
+        if sequence_started_at.strip():
+            try:
+                started_ts = float(sequence_started_at.strip())
+            except ValueError:
+                started_ts = None
+
+        image_bytes = await file.read()
+        sequence_bytes: List[bytes] = []
+        if frames:
+            for item in frames[: LIVENESS_CONFIG.max_frames]:
+                raw = await item.read()
+                if raw:
+                    sequence_bytes.append(raw)
+        if not sequence_bytes and image_bytes:
+            sequence_bytes = [image_bytes]
+
+        event_time_ist = format_timestamp(get_current_ist())
+
+        # -----------------------------------------------------------------
+        # PHASE 1 GATE: VIDEO-BASED PASSIVE LIVENESS (MUST PRECEDE IDENTITY)
+        # -----------------------------------------------------------------
+        liveness = await asyncio.to_thread(
+            evaluate_liveness_sequence_sync,
+            sequence_bytes,
+            is_context_crop=is_ctx_crop,
+            sequence_started_at=started_ts,
+        )
+
+        if liveness.status == LivenessStatus.MODEL_UNAVAILABLE:
+            sec_event = log_security_event(
+                clean_cam, clean_track, "liveness_model_error", liveness.model_version
+            )
+            await manager.broadcast(
+                {
+                    "event": "liveness_model_error",
+                    "camera_id": clean_cam,
+                    "track_id": clean_track,
+                    "liveness_status": LivenessStatus.MODEL_UNAVAILABLE.value,
+                    "model_version": liveness.model_version,
+                    "reason": liveness.reason,
+                    "event_time_ist": event_time_ist,
+                    "liveness": LIVENESS_ENGINE.status(),
+                    "security_event": sec_event,
+                }
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "liveness_model_error",
+                    "liveness_status": LivenessStatus.MODEL_UNAVAILABLE.value,
+                    "user_id": None,
+                    "similarity_score": 0.0,
+                    "camera_id": clean_cam,
+                    "camera_type": clean_cam_type,
+                    "track_id": clean_track,
+                    "reason": liveness.reason,
+                    "event_time_ist": event_time_ist,
+                },
+            )
+
+        if liveness.status == LivenessStatus.SPOOF:
+            sec_event = log_security_event(
+                clean_cam, clean_track, "spoof_detected", liveness.model_version
+            )
+            await manager.broadcast(
+                {
+                    "event": "spoof_detected",
+                    "camera_id": clean_cam,
+                    "track_id": clean_track,
+                    "liveness_status": LivenessStatus.SPOOF.value,
+                    "real_score": round(liveness.real_score, 4),
+                    "spoof_score": round(liveness.spoof_score, 4),
+                    "model_version": liveness.model_version,
+                    "reason": liveness.reason,
+                    "event_time_ist": event_time_ist,
+                    "liveness": LIVENESS_ENGINE.status(),
+                    "security_event": sec_event,
+                }
+            )
+            return {
+                "status": "spoof_detected",
+                "liveness_status": LivenessStatus.SPOOF.value,
+                "user_id": None,
+                "name": "Spoof Blocked",
+                "similarity_score": 0.0,
+                "real_score": round(liveness.real_score, 4),
+                "spoof_score": round(liveness.spoof_score, 4),
+                "camera_id": clean_cam,
+                "camera_type": clean_cam_type,
+                "track_id": clean_track,
+                "reason": liveness.reason,
+                "event_time_ist": event_time_ist,
+            }
+
+        if liveness.status != LivenessStatus.LIVE:
+            sec_event = log_security_event(
+                clean_cam, clean_track, "liveness_uncertain", liveness.model_version
+            )
+            await manager.broadcast(
+                {
+                    "event": "liveness_uncertain",
+                    "camera_id": clean_cam,
+                    "track_id": clean_track,
+                    "liveness_status": LivenessStatus.UNCERTAIN.value,
+                    "real_score": round(liveness.real_score, 4),
+                    "model_version": liveness.model_version,
+                    "reason": liveness.reason,
+                    "event_time_ist": event_time_ist,
+                    "liveness": LIVENESS_ENGINE.status(),
+                    "security_event": sec_event,
+                }
+            )
+            return {
+                "status": "liveness_uncertain",
+                "liveness_status": LivenessStatus.UNCERTAIN.value,
+                "user_id": None,
+                "similarity_score": 0.0,
+                "real_score": round(liveness.real_score, 4),
+                "camera_id": clean_cam,
+                "camera_type": clean_cam_type,
+                "track_id": clean_track,
+                "reason": liveness.reason,
+                "event_time_ist": event_time_ist,
+            }
+
+        # -----------------------------------------------------------------
+        # PHASE 2: STRICT FACE ALIGNMENT (require_face=True AFTER LIVE)
+        # -----------------------------------------------------------------
+        embedding = None
+        if clear_capture:
+            align_candidates = [image_bytes]
+            if 0 <= liveness.best_frame_index < len(sequence_bytes):
+                best_seq = sequence_bytes[liveness.best_frame_index]
+                if best_seq != image_bytes:
+                    align_candidates.append(best_seq)
+
+            for cand_bytes in align_candidates:
+                try:
+                    emb, _ = await asyncio.to_thread(
+                        extract_canonical_face_embedding_sync, cand_bytes, True
+                    )
+                    if emb is not None:
+                        embedding = emb
+                        break
+                except ValueError:
+                    continue
+
+            if embedding is None:
+                return {
+                    "status": "alignment_failed",
+                    "liveness_status": LivenessStatus.LIVE.value,
+                    "user_id": None,
+                    "similarity_score": 0.0,
+                    "real_score": round(liveness.real_score, 4),
+                    "camera_id": clean_cam,
+                    "camera_type": clean_cam_type,
+                    "track_id": clean_track,
+                    "event_time_ist": event_time_ist,
+                }
 
         search_engine = "typesense"
 
-        if not clear_capture:
-            user_id = "UNKNOWN"
-            name = "Unknown Visitor"
-            score = 0.0
-            classification = "UNKNOWN"
-        elif embedding is None:
+        if not clear_capture or embedding is None:
             user_id = "UNKNOWN"
             name = "Unknown Visitor"
             score = 0.0
@@ -859,21 +1092,23 @@ async def process_attendance(
                 record_attendance_strict,
                 user_id=user_id,
                 name=name,
-                camera_id=camera_id.upper(),
-                camera_type=camera_type.upper(),
+                camera_id=clean_cam,
+                camera_type=clean_cam_type,
                 live_photo_url=live_photo_url,
                 score=score,
                 classification=classification,
                 incoming_embedding=embedding,
             )
 
-        event_time_ist = format_timestamp(get_current_ist())
         detection_event = {
             "action": action,
             "user_id": user_id,
             "name": name,
-            "camera_id": camera_id.upper(),
-            "camera_type": camera_type.upper(),
+            "camera_id": clean_cam,
+            "camera_type": clean_cam_type,
+            "track_id": clean_track,
+            "liveness_status": LivenessStatus.LIVE.value,
+            "real_score": round(liveness.real_score, 4),
             "similarity_score": round(score, 4),
             "threshold": RECOGNITION_THRESHOLD,
             "search_engine": search_engine,
@@ -895,6 +1130,7 @@ async def process_attendance(
                 "search_engine": search_engine,
                 "recognition_threshold": RECOGNITION_THRESHOLD,
                 "vector_store": TYPESENSE_VECTOR_STORE.status(),
+                "liveness": LIVENESS_ENGINE.status(),
             })
         elif action not in ["invalid_image", "illegal_gate_operation"]:
             await manager.broadcast({
@@ -904,16 +1140,20 @@ async def process_attendance(
                 "search_engine": search_engine,
                 "recognition_threshold": RECOGNITION_THRESHOLD,
                 "vector_store": TYPESENSE_VECTOR_STORE.status(),
+                "liveness": LIVENESS_ENGINE.status(),
             })
 
         return {
             "status": action,
+            "liveness_status": LivenessStatus.LIVE.value,
+            "real_score": round(liveness.real_score, 4),
+            "track_id": clean_track,
             "user_id": user_id,
             "name": name,
             "similarity_score": round(score, 4),
             "threshold": RECOGNITION_THRESHOLD,
-            "camera_id": camera_id.upper(),
-            "camera_type": camera_type.upper(),
+            "camera_id": clean_cam,
+            "camera_type": clean_cam_type,
             "search_engine": search_engine,
             "event_time_ist": event_time_ist,
         }
@@ -932,7 +1172,9 @@ async def websocket_endpoint(websocket: WebSocket):
             "logs": attendance_records,
             "stream_cameras": _serialize_active_stream_cameras(),
             "recent_detections": RECENT_CAMERA_DETECTIONS[:10],
+            "security_events": get_recent_security_events(25),
             "vector_store": TYPESENSE_VECTOR_STORE.status(),
+            "liveness": LIVENESS_ENGINE.status(),
             "recognition_threshold": RECOGNITION_THRESHOLD,
             "server_time_ist": format_timestamp(get_current_ist()),
         }, default=str)

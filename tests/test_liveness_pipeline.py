@@ -1,0 +1,334 @@
+"""Unit, ONNX inference, temporal aggregation, concurrency, and fail-closed liveness tests."""
+
+import asyncio
+import io
+import json
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from fastapi.responses import JSONResponse
+from starlette.datastructures import UploadFile
+
+from liveness.config import LivenessConfig, LivenessStatus, load_liveness_config
+from liveness.engine import FrameLivenessPrediction, MiniFASNetOnnxEngine
+from liveness.preprocessing import crop_context_face_bgr, prepare_minifasnet_chw
+from liveness.temporal import LivenessEvaluation, TemporalLivenessAnalyzer
+import main as backend_main
+
+
+def _make_jpeg_bytes(width: int = 216, height: int = 216, textured: bool = True) -> bytes:
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    if textured:
+        ys, xs = np.indices((height, width))
+        pattern = (((xs // 4) + (ys // 4)) % 2) * 180 + 30
+        img[:, :, 0] = pattern
+        img[:, :, 1] = np.clip(pattern + 20, 0, 255)
+        img[:, :, 2] = np.clip(255 - pattern, 0, 255)
+    ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    return encoded.tobytes()
+
+
+def _make_upload(filename: str, payload: bytes) -> UploadFile:
+    return UploadFile(filename=filename, file=io.BytesIO(payload))
+
+
+class TestLivenessModelAndPreprocessing(unittest.TestCase):
+    def setUp(self):
+        self.base_dir = Path(__file__).resolve().parent.parent
+        self.config = load_liveness_config(self.base_dir)
+
+    def test_preprocessing_matches_minifasnet_bgr_0_255_nchw(self):
+        bgr = np.full((300, 300, 3), 120, dtype=np.uint8)
+        crop = crop_context_face_bgr(bgr, [100, 100, 180, 180], scale=2.7, target_size=(80, 80))
+        self.assertIsNotNone(crop)
+        self.assertEqual(crop.shape, (80, 80, 3))
+
+        chw = prepare_minifasnet_chw(bgr, [100, 100, 180, 180], scale=2.7)
+        self.assertIsNotNone(chw)
+        self.assertEqual(chw.shape, (3, 80, 80))
+        self.assertEqual(chw.dtype, np.float32)
+        self.assertGreater(float(chw.max()), 10.0)
+
+    def test_onnx_engine_real_cpu_inference_and_benchmark(self):
+        engine = MiniFASNetOnnxEngine(self.config)
+        self.assertTrue(engine.is_available, f"Engine error: {engine.status()}")
+        batch = np.random.randint(0, 255, (5, 3, 80, 80)).astype(np.float32)
+
+        t0 = time.perf_counter()
+        preds = engine.predict_batch(batch)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"\n[BENCHMARK] 5-frame MiniFASNetV2 ONNX CPU batch latency: {elapsed_ms:.2f} ms")
+
+        self.assertEqual(len(preds), 5)
+        for p in preds:
+            total = p.print_score + p.real_score + p.replay_score
+            self.assertAlmostEqual(total, 1.0, places=4)
+
+    def test_missing_model_fails_closed_model_unavailable(self):
+        bad_cfg = LivenessConfig(
+            **{
+                **self.config.__dict__,
+                "model_path": Path("/tmp/non_existent_minifasnet_test.onnx"),
+            }
+        )
+        engine = MiniFASNetOnnxEngine(bad_cfg)
+        analyzer = TemporalLivenessAnalyzer(engine, bad_cfg)
+        self.assertFalse(engine.is_available)
+
+        seq = [_make_jpeg_bytes() for _ in range(5)]
+        res = analyzer.evaluate_jpeg_sequence(seq, is_context_crop=True)
+        self.assertEqual(res.status, LivenessStatus.MODEL_UNAVAILABLE)
+
+
+class TestTemporalAggregation(unittest.TestCase):
+    def setUp(self):
+        self.base_dir = Path(__file__).resolve().parent.parent
+        self.config = load_liveness_config(self.base_dir)
+        self.engine = MiniFASNetOnnxEngine(self.config)
+        self.analyzer = TemporalLivenessAnalyzer(self.engine, self.config)
+
+    def test_prompt_live_example_scores_pass(self):
+        preds = [
+            FrameLivenessPrediction(0.05, s, 0.95 - s, 1.0 - s, 1)
+            for s in (0.91, 0.89, 0.94, 0.92, 0.90)
+        ]
+        res = self.analyzer.aggregate_predictions(preds, frames_received=5)
+        self.assertEqual(res.status, LivenessStatus.LIVE)
+        self.assertGreaterEqual(res.real_score, 0.90)
+
+    def test_spoof_predictions_return_spoof(self):
+        preds = [
+            FrameLivenessPrediction(0.10, 0.15, 0.75, 0.85, 2)
+            for _ in range(5)
+        ]
+        res = self.analyzer.aggregate_predictions(preds, frames_received=5)
+        self.assertEqual(res.status, LivenessStatus.SPOOF)
+
+    def test_high_variance_uncertain_never_treated_as_live(self):
+        preds = [
+            FrameLivenessPrediction(0.02, 0.95, 0.03, 0.05, 1),
+            FrameLivenessPrediction(0.40, 0.15, 0.45, 0.85, 2),
+            FrameLivenessPrediction(0.02, 0.94, 0.04, 0.06, 1),
+            FrameLivenessPrediction(0.40, 0.18, 0.42, 0.82, 2),
+            FrameLivenessPrediction(0.02, 0.92, 0.06, 0.08, 1),
+        ]
+        res = self.analyzer.aggregate_predictions(preds, frames_received=5)
+        self.assertEqual(res.status, LivenessStatus.UNCERTAIN)
+
+    def test_insufficient_or_blurry_or_stale_sequence_returns_uncertain(self):
+        crisp = _make_jpeg_bytes(textured=True)
+        blurry = _make_jpeg_bytes(textured=False)
+
+        self.assertEqual(
+            self.analyzer.evaluate_jpeg_sequence([crisp], is_context_crop=True).status,
+            LivenessStatus.UNCERTAIN,
+        )
+        self.assertEqual(
+            self.analyzer.evaluate_jpeg_sequence([blurry] * 5, is_context_crop=True).status,
+            LivenessStatus.UNCERTAIN,
+        )
+        self.assertEqual(
+            self.analyzer.evaluate_jpeg_sequence(
+                [crisp] * 5,
+                is_context_crop=True,
+                sequence_started_at=time.time() - 60.0,
+            ).status,
+            LivenessStatus.UNCERTAIN,
+        )
+
+
+class TestBackendLivenessIntegration(unittest.TestCase):
+    def test_liveness_status_and_events_endpoints(self):
+        body = asyncio.run(backend_main.get_liveness_status())
+        self.assertTrue(body["engine"]["available"])
+        self.assertEqual(body["config"]["crop_scale"], 2.7)
+
+        ev_body = asyncio.run(backend_main.get_liveness_events(limit=10))
+        self.assertIn("events", ev_body)
+        for ev in ev_body["events"]:
+            self.assertNotIn("image", ev)
+            self.assertNotIn("embedding", ev)
+
+    def test_single_frame_process_fails_closed_uncertain(self):
+        jpg = _make_jpeg_bytes()
+        with patch.object(backend_main, "identify_face_with_engine") as mock_id, \
+             patch.object(backend_main, "log_security_event", return_value={"id": 999, "camera_id": "SYSTEM_CAM", "track_id": "t_single", "event_type": "liveness_uncertain", "model_version": "test", "created_at": "2026-12-08 12:00:00"}):
+            res = asyncio.run(
+                backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    camera_id="SYSTEM_CAM",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    frames=None,
+                    track_id="t_single",
+                    context_cropped="false",
+                    sequence_started_at="",
+                )
+            )
+            self.assertEqual(res["status"], "liveness_uncertain")
+            self.assertEqual(res["liveness_status"], "UNCERTAIN")
+            mock_id.assert_not_called()
+
+    def test_spoof_sequence_blocks_recognition_and_attendance(self):
+        jpg = _make_jpeg_bytes()
+        spoof_eval = LivenessEvaluation(
+            status=LivenessStatus.SPOOF,
+            real_score=0.12,
+            spoof_score=0.88,
+            frames_received=5,
+            frames_evaluated=5,
+            best_frame_index=0,
+            model_version="MiniFASNetV2-2.7x-80x80",
+            reason="Spoof attack detected",
+            per_frame_real_scores=[0.12] * 5,
+        )
+        with patch.object(backend_main, "evaluate_liveness_sequence_sync", return_value=spoof_eval), \
+             patch.object(backend_main, "identify_face_with_engine") as mock_id, \
+             patch.object(backend_main, "record_attendance_strict") as mock_rec, \
+             patch.object(backend_main, "log_security_event", return_value={"id": 1001, "camera_id": "OFFICE_RTSP_LOGIN", "track_id": "face_spoof", "event_type": "spoof_detected", "model_version": "MiniFASNetV2", "created_at": "2026-12-08 12:00:00"}) as mock_log:
+            res = asyncio.run(
+                backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    frames=[_make_upload(f"f{i}.jpg", jpg) for i in range(5)],
+                    camera_id="OFFICE_RTSP_LOGIN",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    track_id="face_spoof",
+                    context_cropped="true",
+                    sequence_started_at="",
+                )
+            )
+            self.assertEqual(res["status"], "spoof_detected")
+            self.assertEqual(res["liveness_status"], "SPOOF")
+            mock_id.assert_not_called()
+            mock_rec.assert_not_called()
+            mock_log.assert_called_once()
+
+    def test_model_unavailable_returns_503_and_blocks(self):
+        jpg = _make_jpeg_bytes()
+        err_eval = LivenessEvaluation(
+            status=LivenessStatus.MODEL_UNAVAILABLE,
+            real_score=0.0,
+            spoof_score=0.0,
+            frames_received=5,
+            frames_evaluated=0,
+            best_frame_index=0,
+            model_version="MiniFASNetV2-2.7x-80x80",
+            reason="Model file missing",
+            per_frame_real_scores=[],
+        )
+        with patch.object(backend_main, "evaluate_liveness_sequence_sync", return_value=err_eval), \
+             patch.object(backend_main, "identify_face_with_engine") as mock_id, \
+             patch.object(backend_main, "log_security_event", return_value=None):
+            res = asyncio.run(
+                backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    camera_id="OFFICE_RTSP_LOGIN",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    frames=None,
+                    track_id="t_err",
+                    context_cropped="false",
+                    sequence_started_at="",
+                )
+            )
+            self.assertIsInstance(res, JSONResponse)
+            self.assertEqual(res.status_code, 503)
+            data = json.loads(res.body.decode("utf-8"))
+            self.assertEqual(data["liveness_status"], "MODEL_UNAVAILABLE")
+            mock_id.assert_not_called()
+
+    def test_live_enforces_strict_require_face_true_and_handles_concurrent_tracks(self):
+        jpg = _make_jpeg_bytes()
+        live_eval = LivenessEvaluation(
+            status=LivenessStatus.LIVE,
+            real_score=0.92,
+            spoof_score=0.08,
+            frames_received=5,
+            frames_evaluated=5,
+            best_frame_index=0,
+            model_version="MiniFASNetV2-2.7x-80x80",
+            reason="Verified live",
+            per_frame_real_scores=[0.92] * 5,
+        )
+        spoof_eval = LivenessEvaluation(
+            status=LivenessStatus.SPOOF,
+            real_score=0.10,
+            spoof_score=0.90,
+            frames_received=5,
+            frames_evaluated=5,
+            best_frame_index=0,
+            model_version="MiniFASNetV2-2.7x-80x80",
+            reason="Spoof track",
+            per_frame_real_scores=[0.10] * 5,
+        )
+        fake_emb = np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+
+        with patch.object(backend_main, "evaluate_liveness_sequence_sync", return_value=live_eval), \
+             patch.object(backend_main, "extract_canonical_face_embedding_sync", side_effect=ValueError("No aligned face")) as mock_align, \
+             patch.object(backend_main, "identify_face_with_engine") as mock_id:
+            res = asyncio.run(
+                backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    camera_id="SYSTEM_CAM",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    frames=None,
+                    track_id="t_align_fail",
+                    context_cropped="false",
+                    sequence_started_at="",
+                )
+            )
+            self.assertEqual(res["status"], "alignment_failed")
+            self.assertTrue(mock_align.call_args[0][1])  # require_face=True enforced
+            mock_id.assert_not_called()
+
+        def side_eval(seq, **_kwargs):
+            return spoof_eval if len(seq) == 6 else live_eval
+
+        async def run_concurrent():
+            with patch.object(backend_main, "evaluate_liveness_sequence_sync", side_effect=side_eval), \
+                 patch.object(backend_main, "extract_canonical_face_embedding_sync", return_value=(fake_emb, None)) as mock_align2, \
+                 patch.object(backend_main, "identify_face_with_engine", return_value=("Emp_01", "Himanshu Shukla", 0.95, "REGISTERED", "typesense")), \
+                 patch.object(backend_main, "save_live_punch_photo", return_value="/captures/live_punches/test.jpg"), \
+                 patch.object(backend_main, "record_attendance_strict", return_value=("login_recorded", [], {"id": 500, "user_id": "Emp_01", "name": "Himanshu Shukla", "status": "IN OFFICE"})), \
+                 patch.object(backend_main, "log_security_event", return_value=None):
+                t_live = backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    frames=[_make_upload(f"l{i}.jpg", jpg) for i in range(5)],
+                    camera_id="OFFICE_RTSP_LOGIN",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    track_id="login_face_001",
+                    context_cropped="true",
+                    sequence_started_at="",
+                )
+                t_spoof = backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpg),
+                    frames=[_make_upload(f"s{i}.jpg", jpg) for i in range(6)],
+                    camera_id="OFFICE_RTSP_LOGIN",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    track_id="login_face_002",
+                    context_cropped="true",
+                    sequence_started_at="",
+                )
+                res_live, res_spoof = await asyncio.gather(t_live, t_spoof)
+                self.assertTrue(mock_align2.call_args[0][1])  # require_face=True enforced
+                return res_live, res_spoof
+
+        res_live, res_spoof = asyncio.run(run_concurrent())
+        self.assertEqual(res_live["status"], "login_recorded")
+        self.assertEqual(res_live["liveness_status"], "LIVE")
+        self.assertEqual(res_live["user_id"], "Emp_01")
+        self.assertEqual(res_spoof["status"], "spoof_detected")
+        self.assertEqual(res_spoof["liveness_status"], "SPOOF")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

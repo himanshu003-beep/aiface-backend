@@ -12,10 +12,13 @@ venv/
 __pycache__/
 *.py[cod]
 
-# Generated media, captures & local backups
+# Generated media, captures, weights & local backups
 captures/
 employee_photos/
 backups/
+liveness/models/*.onnx
+*.onnx
+*.pth
 *.backup
 *.sql
 *.dump
