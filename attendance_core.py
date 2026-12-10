@@ -16,7 +16,7 @@ import torch
 from dbutils.pooled_db import PooledDB
 from dotenv import load_dotenv
 from facenet_pytorch import InceptionResnetV1, MTCNN
-from PIL import Image
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pymysql.cursors import DictCursor
 
 if __package__:
@@ -77,6 +77,9 @@ except ValueError:
     DASHBOARD_REFRESH_INTERVAL = 15
 
 GPU_MODEL_LOCK = threading.Lock()
+REGISTERED_USERS_LOCK = threading.RLock()
+_TYPESENSE_RESYNC_LOCK = threading.Lock()
+_LAST_TYPESENSE_RESYNC_AT: float = 0.0
 
 DB_POOL = PooledDB(
     creator=pymysql,
@@ -130,14 +133,36 @@ def l2_normalize(vec: Any) -> np.ndarray:
 
     return arr / norm
 
-def extract_canonical_face_embedding_sync(image_bytes: bytes, require_face: bool = True) -> Tuple[Optional[np.ndarray], Optional[Image.Image]]:
-    np_arr = np.frombuffer(image_bytes, np.uint8)
-    cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+def _decode_normalized_pil_and_cv(
+    image_bytes: bytes, max_dim: int = 1920
+) -> Tuple[np.ndarray, Image.Image]:
+    """Decode uploaded image bytes safely, fix phone EXIF rotation, and cap giant dimensions."""
+    if not image_bytes:
+        raise ValueError("Empty image buffer.")
+    try:
+        pil_raw = Image.open(io.BytesIO(image_bytes))
+        pil_rgb = ImageOps.exif_transpose(pil_raw).convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(
+            "Unsupported or corrupted image file. Please upload a valid JPEG or PNG photo."
+        ) from exc
 
-    if cv_img is None:
+    w, h = pil_rgb.size
+    if w <= 0 or h <= 0:
+        raise ValueError("Invalid image dimensions.")
+    if max(w, h) > max_dim:
+        scale = float(max_dim) / float(max(w, h))
+        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        pil_rgb = pil_rgb.resize(new_size, Image.Resampling.LANCZOS)
+
+    cv_bgr = cv2.cvtColor(np.array(pil_rgb), cv2.COLOR_RGB2BGR)
+    if cv_bgr is None or cv_bgr.size == 0:
         raise ValueError("Invalid image buffer.")
+    return cv_bgr, pil_rgb
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+
+def extract_canonical_face_embedding_sync(image_bytes: bytes, require_face: bool = True) -> Tuple[Optional[np.ndarray], Optional[Image.Image]]:
+    _cv_img, img = _decode_normalized_pil_and_cv(image_bytes)
 
     with GPU_MODEL_LOCK:
         face_tensor = mtcnn_aligner(img)
@@ -185,21 +210,20 @@ def compute_image_sharpness(cv_img: Optional[np.ndarray]) -> float:
 
 def inspect_registration_face_sync(image_bytes: bytes) -> Dict[str, Any]:
     """Validate sharpness, face count, and canonical alignment without mutating shared state."""
-    np_arr = np.frombuffer(image_bytes, np.uint8)
-    cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    if cv_img is None:
+    try:
+        cv_img, rgb_img = _decode_normalized_pil_and_cv(image_bytes)
+    except ValueError as exc:
         return {
             "valid": False,
             "face_detected": False,
             "face_count": 0,
             "sharpness": 0.0,
             "min_sharpness": MIN_REG_SHARPNESS,
-            "reason": "Invalid or unreadable image buffer.",
+            "reason": str(exc),
         }
 
     h_img, w_img = cv_img.shape[:2]
     sharpness = round(compute_image_sharpness(cv_img), 1)
-    rgb_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
 
     with GPU_MODEL_LOCK:
         boxes, _ = mtcnn_aligner.detect(rgb_img)
@@ -279,6 +303,13 @@ def inspect_registration_face_sync(image_bytes: bytes) -> Dict[str, Any]:
     }
 
 REGISTERED_USERS: Dict[str, Dict[str, Any]] = {}
+
+
+def get_registered_users_snapshot() -> Dict[str, Dict[str, Any]]:
+    """Thread-safe shallow snapshot of REGISTERED_USERS for concurrent readers."""
+    with REGISTERED_USERS_LOCK:
+        return {k: dict(v) for k, v in REGISTERED_USERS.items()}
+
 
 attendance_records: List[Dict[str, Any]] = []
 
@@ -512,7 +543,8 @@ def sync_employee_to_typesense(
     emp_id: str, embeddings: Optional[List[np.ndarray]] = None
 ) -> Dict[str, Any]:
     """Index one employee in Typesense directly (reads from MySQL if transient embeddings are not passed)."""
-    employee = REGISTERED_USERS.get(emp_id)
+    with REGISTERED_USERS_LOCK:
+        employee = dict(REGISTERED_USERS[emp_id]) if emp_id in REGISTERED_USERS else None
     if employee is None:
         return {"enabled": True, "synced": False, "count": 0}
 
@@ -682,19 +714,20 @@ def init_db_and_load_state():
             cur.execute("SELECT emp_id, name, photo_url, latest_live_photo, latest_live_timestamp, embedding_json FROM employees")
             emp_rows = cur.fetchall()
 
-            REGISTERED_USERS.clear()
+            with REGISTERED_USERS_LOCK:
+                REGISTERED_USERS.clear()
 
-            for er in emp_rows:
-                vec_list = parse_stored_embeddings(er["embedding_json"])
+                for er in emp_rows:
+                    vec_list = parse_stored_embeddings(er["embedding_json"])
 
-                if vec_list:
-                    REGISTERED_USERS[er["emp_id"]] = {
-                        "name": er["name"],
-                        "photo_url": er.get("photo_url", ""),
-                        "latest_live_photo": er.get("latest_live_photo", ""),
-                        "latest_live_timestamp": er.get("latest_live_timestamp", ""),
-                        "vector_count": len(vec_list),
-                    }
+                    if vec_list:
+                        REGISTERED_USERS[er["emp_id"]] = {
+                            "name": er["name"],
+                            "photo_url": er.get("photo_url", ""),
+                            "latest_live_photo": er.get("latest_live_photo", ""),
+                            "latest_live_timestamp": er.get("latest_live_timestamp", ""),
+                            "vector_count": len(vec_list),
+                        }
 
             sync_typesense_index()
 
@@ -704,7 +737,7 @@ def init_db_and_load_state():
 
                        similarity_score, login_time, logout_time, duration, status
 
-                FROM attendance ORDER BY id DESC LIMIT 500
+                FROM attendance ORDER BY id DESC LIMIT 1000
 
             """)
 
@@ -716,15 +749,23 @@ def init_db_and_load_state():
 
                 SELECT id, camera_id, track_id, event_type, model_version,
 
-                       DATE_FORMAT(created_at, %s) AS created_at
+                       UNIX_TIMESTAMP(created_at) AS created_epoch
 
                 FROM security_events ORDER BY id DESC LIMIT 100
 
-            """, ("%Y-%m-%d %H:%i:%s",))
-            sec_rows = cur.fetchall() or []
+            """)
+            sec_rows = []
+            for srow in cur.fetchall() or []:
+                epoch_val = srow.pop("created_epoch", None)
+                srow["created_at"] = (
+                    format_timestamp(datetime.fromtimestamp(float(epoch_val), IST))
+                    if epoch_val is not None
+                    else format_timestamp(get_current_ist())
+                )
+                sec_rows.append(srow)
             with SECURITY_EVENT_LOCK:
                 RECENT_SECURITY_EVENTS.clear()
-                RECENT_SECURITY_EVENTS.extend(list(sec_rows))
+                RECENT_SECURITY_EVENTS.extend(sec_rows)
             print(
                 f"[*] Liveness engine ready={LIVENESS_ENGINE.is_available} "
                 f"(model={LIVENESS_CONFIG.model_version}) | Restored {len(RECENT_SECURITY_EVENTS)} security events."
@@ -831,6 +872,7 @@ def _find_active_unknown_match(
 
 def identify_face_with_engine(incoming_embedding: np.ndarray) -> Tuple[str, str, float, str, str]:
     """Identify face strictly via Typesense at the fixed recognition threshold (no NumPy vector cache)."""
+    global _LAST_TYPESENSE_RESYNC_AT
     in_vec = l2_normalize(incoming_embedding)
     best_user_id = "UNKNOWN"
     best_name = "Unknown Visitor"
@@ -838,21 +880,30 @@ def identify_face_with_engine(incoming_embedding: np.ndarray) -> Tuple[str, str,
     classification = "UNKNOWN"
     search_engine = "typesense"
 
-    if REGISTERED_USERS:
+    users_snapshot = get_registered_users_snapshot()
+    if users_snapshot:
+        active_ids = set(users_snapshot)
         try:
             typesense_match = TYPESENSE_VECTOR_STORE.search_best_employee_embedding(
                 in_vec,
-                set(REGISTERED_USERS),
+                active_ids,
             )
             if typesense_match is None:
-                sync_typesense_index()
-                typesense_match = TYPESENSE_VECTOR_STORE.search_best_employee_embedding(
-                    in_vec,
-                    set(REGISTERED_USERS),
-                )
+                should_resync = False
+                now_ts = time.time()
+                with _TYPESENSE_RESYNC_LOCK:
+                    if now_ts - _LAST_TYPESENSE_RESYNC_AT >= 60.0:
+                        _LAST_TYPESENSE_RESYNC_AT = now_ts
+                        should_resync = True
+                if should_resync:
+                    sync_typesense_index()
+                    typesense_match = TYPESENSE_VECTOR_STORE.search_best_employee_embedding(
+                        in_vec,
+                        active_ids,
+                    )
             if typesense_match is not None:
                 best_user_id = typesense_match["emp_id"]
-                best_name = REGISTERED_USERS[best_user_id]["name"]
+                best_name = users_snapshot.get(best_user_id, {}).get("name", typesense_match.get("name", ""))
                 highest_score = float(typesense_match["similarity"])
         except TypesenseVectorStoreError as error:
             search_engine = "typesense_error"
@@ -890,7 +941,7 @@ def record_attendance_strict(user_id: str, name: str, camera_id: str, camera_typ
 
     # 1. HARDWARE GATE SANITY CHECK
     login_only_cameras = {"SYSTEM_CAM", "LAPTOP_CAM", "OFFICE_RTSP_LOGIN"}
-    logout_only_cameras = {"OFFICE_RTSP", "OFFICE_RTSP_LOGOUT"}
+    logout_only_cameras = {"OFFICE_RTSP", "OFFICE_RTSP_LOGOUT", "LAPTOP_LOGOUT_CAM"}
 
     if camera_id in login_only_cameras and camera_type != "LOGIN":
         print(f"[SECURITY REJECT] {camera_id} attempted illegal checkout! Denied.")
@@ -909,26 +960,31 @@ def record_attendance_strict(user_id: str, name: str, camera_id: str, camera_typ
     if not is_unknown and current_ts - ATTENDANCE_PUNCH_COOLDOWN.get(cooldown_key, 0.0) < 10.0:
         return "cooldown_throttled", attendance_records, None
 
-    registered_photo = REGISTERED_USERS.get(user_id, {}).get("photo_url", "")
+    with REGISTERED_USERS_LOCK:
+        registered_photo = REGISTERED_USERS.get(user_id, {}).get("photo_url", "")
 
     # Update employee's live snapshot link in master state and database
-    if classification == "REGISTERED" and user_id in REGISTERED_USERS:
-        REGISTERED_USERS[user_id]["latest_live_photo"] = live_photo_url
-        REGISTERED_USERS[user_id]["latest_live_timestamp"] = time_str
-        conn_up = None
+    if classification == "REGISTERED":
+        with REGISTERED_USERS_LOCK:
+            in_users = user_id in REGISTERED_USERS
+            if in_users:
+                REGISTERED_USERS[user_id]["latest_live_photo"] = live_photo_url
+                REGISTERED_USERS[user_id]["latest_live_timestamp"] = time_str
+        if in_users:
+            conn_up = None
 
-        try:
-            conn_up = get_db_connection()
+            try:
+                conn_up = get_db_connection()
 
-            with conn_up.cursor() as cur:
-                cur.execute(
-                    "UPDATE employees SET latest_live_photo=%s, latest_live_timestamp=%s WHERE emp_id=%s",
-                    (live_photo_url, time_str, user_id)
-                )
-        except Exception as e:
-            print(f"[LIVE PHOTO LINK ERROR] -> {e}")
-        finally:
-            if conn_up: conn_up.close()
+                with conn_up.cursor() as cur:
+                    cur.execute(
+                        "UPDATE employees SET latest_live_photo=%s, latest_live_timestamp=%s WHERE emp_id=%s",
+                        (live_photo_url, time_str, user_id)
+                    )
+            except Exception as e:
+                print(f"[LIVE PHOTO LINK ERROR] -> {e}")
+            finally:
+                if conn_up: conn_up.close()
 
     # -------------------------------------------------------------------------
 
@@ -1017,6 +1073,11 @@ def record_attendance_strict(user_id: str, name: str, camera_id: str, camera_typ
         elif camera_type == "LOGIN":
             if active_unknown:
                 return "unknown_suppressed", attendance_records, None
+            if TYPESENSE_VECTOR_STORE.status().get("last_error"):
+                outage_key = f"{camera_id}_UNKNOWN_OUTAGE"
+                if current_ts - ATTENDANCE_PUNCH_COOLDOWN.get(outage_key, 0.0) < 15.0:
+                    return "unknown_suppressed", attendance_records, None
+                ATTENDANCE_PUNCH_COOLDOWN[outage_key] = current_ts
 
             new_entry = {
                 "id": None, "user_id": "UNKNOWN", "name": "Unknown Visitor",

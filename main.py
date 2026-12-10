@@ -35,6 +35,7 @@ if __package__:
         MIN_REG_SHARPNESS,
         RECOGNITION_THRESHOLD,
         REGISTERED_USERS,
+        REGISTERED_USERS_LOCK,
         TYPESENSE_VECTOR_STORE,
         UNKNOWN_DIR,
         UNKNOWN_THRESHOLD,
@@ -47,6 +48,7 @@ if __package__:
         get_current_ist,
         get_db_connection,
         get_recent_security_events,
+        get_registered_users_snapshot,
         identify_face_strict,
         identify_face_with_engine,
         inspect_registration_face_sync,
@@ -75,6 +77,7 @@ else:
         MIN_REG_SHARPNESS,
         RECOGNITION_THRESHOLD,
         REGISTERED_USERS,
+        REGISTERED_USERS_LOCK,
         TYPESENSE_VECTOR_STORE,
         UNKNOWN_DIR,
         UNKNOWN_THRESHOLD,
@@ -87,6 +90,7 @@ else:
         get_current_ist,
         get_db_connection,
         get_recent_security_events,
+        get_registered_users_snapshot,
         identify_face_strict,
         identify_face_with_engine,
         inspect_registration_face_sync,
@@ -474,24 +478,52 @@ async def capture_registration_rtsp_snapshot(gate: str):
 
 @app.post("/api/employees/validate-face")
 async def validate_registration_face(file: UploadFile = File(...)):
-    image_bytes = await file.read()
+    try:
+        image_bytes = await file.read()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "valid": False,
+                "face_detected": False,
+                "sharpness": 0.0,
+                "reason": f"Could not read uploaded photo: {exc}",
+            },
+        )
     if not image_bytes:
         return JSONResponse(
             status_code=400,
-            content={"valid": False, "face_detected": False, "reason": "Empty image upload."},
+            content={
+                "valid": False,
+                "face_detected": False,
+                "sharpness": 0.0,
+                "reason": "Empty image upload.",
+            },
         )
-    result = await asyncio.to_thread(inspect_registration_face_sync, image_bytes)
-    return result
+    try:
+        return await asyncio.to_thread(inspect_registration_face_sync, image_bytes)
+    except Exception as exc:
+        print(f"[VALIDATE FACE ERROR] -> {traceback.format_exc()}")
+        return JSONResponse(
+            status_code=400,
+            content={
+                "valid": False,
+                "face_detected": False,
+                "sharpness": 0.0,
+                "reason": f"Could not process uploaded image: {exc}",
+            },
+        )
 
 @app.get("/api/employees/{emp_id}/photos")
 
 def get_employee_photos_comparison(emp_id: str):
     clean_id = emp_id.strip()
+    users = get_registered_users_snapshot()
 
-    if clean_id not in REGISTERED_USERS:
+    if clean_id not in users:
         raise HTTPException(status_code=404, detail="Employee not found")
 
-    user_info = REGISTERED_USERS[clean_id]
+    user_info = users[clean_id]
     registered_photo = user_info.get("photo_url", "")
     latest_live_photo = user_info.get("latest_live_photo", "")
     latest_live_timestamp = user_info.get("latest_live_timestamp", "")
@@ -561,7 +593,7 @@ def get_logs():
 def list_employees():
     result = []
 
-    for uid, data in REGISTERED_USERS.items():
+    for uid, data in get_registered_users_snapshot().items():
         result.append({
             "emp_id": uid,
             "name": data["name"],
@@ -609,6 +641,7 @@ async def register_employee(
         embeddings_list = []
         primary_photo_url = ""
 
+        saved_photo_path = None
         for file in files:
             image_bytes = await file.read()
             if not image_bytes:
@@ -626,6 +659,7 @@ async def register_employee(
                 filename = f"{clean_emp_id}_registered_{int(time.time())}.jpg"
                 filepath = EMPLOYEE_PHOTOS_DIR / filename
                 aligned_pil.save(filepath, "JPEG", quality=95)
+                saved_photo_path = filepath
                 primary_photo_url = f"/employee_photos/{filename}"
 
         if not embeddings_list or not primary_photo_url:
@@ -650,17 +684,41 @@ async def register_employee(
             if conn:
                 conn.close()
 
-        REGISTERED_USERS[clean_emp_id] = {
-            "name": clean_name,
-            "photo_url": primary_photo_url,
-            "latest_live_photo": "",
-            "latest_live_timestamp": "",
-            "vector_count": len(embeddings_list),
-        }
+        with REGISTERED_USERS_LOCK:
+            REGISTERED_USERS[clean_emp_id] = {
+                "name": clean_name,
+                "photo_url": primary_photo_url,
+                "latest_live_photo": "",
+                "latest_live_timestamp": "",
+                "vector_count": len(embeddings_list),
+            }
 
         vector_index = await asyncio.to_thread(
             sync_employee_to_typesense, clean_emp_id, embeddings_list
         )
+        if not vector_index.get("synced"):
+            # Roll back DB + cache so we never leave unindexed phantom employees
+            conn_rb = None
+            try:
+                conn_rb = get_db_connection()
+                with conn_rb.cursor() as cur:
+                    cur.execute("DELETE FROM employees WHERE emp_id = %s", (clean_emp_id,))
+            except Exception:
+                pass
+            finally:
+                if conn_rb:
+                    conn_rb.close()
+            with REGISTERED_USERS_LOCK:
+                REGISTERED_USERS.pop(clean_emp_id, None)
+            if saved_photo_path is not None:
+                try:
+                    saved_photo_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return JSONResponse(
+                status_code=503,
+                content={"message": "Typesense vector store is unreachable; registration rolled back cleanly."},
+            )
 
         print(
             f"[REGISTRATION SUCCESS] Enrolled {clean_name} ({clean_emp_id}) with {len(embeddings_list)} "
@@ -684,8 +742,10 @@ async def add_employee_photos(emp_id: str, files: List[UploadFile] = File(...)):
     clean_id = emp_id.strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,50}", clean_id):
         raise HTTPException(status_code=400, detail="Invalid employee ID.")
-    if clean_id not in REGISTERED_USERS:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+    with REGISTERED_USERS_LOCK:
+        if clean_id not in REGISTERED_USERS:
+            raise HTTPException(status_code=404, detail="Employee not found.")
+        emp_name_snapshot = REGISTERED_USERS[clean_id]["name"]
     if not files:
         raise HTTPException(status_code=400, detail="At least one photo is required.")
 
@@ -723,11 +783,14 @@ async def add_employee_photos(emp_id: str, files: List[UploadFile] = File(...)):
         if conn:
             conn.close()
 
-    REGISTERED_USERS[clean_id]["vector_count"] = len(combined)
+    with REGISTERED_USERS_LOCK:
+        if clean_id in REGISTERED_USERS:
+            REGISTERED_USERS[clean_id]["vector_count"] = len(combined)
+            emp_name_snapshot = REGISTERED_USERS[clean_id]["name"]
     vector_index = await asyncio.to_thread(sync_employee_to_typesense, clean_id, combined)
     return {
         "status": "success",
-        "message": f"Added {len(new_embeddings)} face angle(s) to {REGISTERED_USERS[clean_id]['name']} ({clean_id}) (Typesense Threshold: {RECOGNITION_THRESHOLD:.2f}).",
+        "message": f"Added {len(new_embeddings)} face angle(s) to {emp_name_snapshot} ({clean_id}) (Typesense Threshold: {RECOGNITION_THRESHOLD:.2f}).",
         "vector_count": len(combined),
         "recognition_threshold": RECOGNITION_THRESHOLD,
         "vector_index": vector_index,
@@ -757,7 +820,17 @@ def delete_employee(emp_id: str):
         if conn:
             conn.close()
 
-    REGISTERED_USERS.pop(clean_id, None)
+    with REGISTERED_USERS_LOCK:
+        removed_info = REGISTERED_USERS.pop(clean_id, None)
+
+    photo_rel = str((removed_info or {}).get("photo_url") or "")
+    if photo_rel.startswith("/employee_photos/"):
+        candidate = (EMPLOYEE_PHOTOS_DIR / os.path.basename(photo_rel)).resolve()
+        if candidate.parent == EMPLOYEE_PHOTOS_DIR.resolve() and candidate.is_file():
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     typesense_removed = remove_employee_from_typesense(clean_id)
 
@@ -768,11 +841,7 @@ def delete_employee(emp_id: str):
         "typesense_index_removed": typesense_removed,
     }
 
-@app.post("/api/attendance/clear-dashboard")
-
-def clear_attendance_dashboard():
-    """Back up all attendance rows to JSON, then clear attendance history."""
-
+def _clear_attendance_dashboard_sync() -> dict:
     conn = None
     backup_path = BACKUPS_DIR / f"attendance_{int(time.time())}.json"
 
@@ -794,7 +863,6 @@ def clear_attendance_dashboard():
 
             rows = cur.fetchall() or []
 
-            # Save backup before deleting anything.
             with backup_path.open("w", encoding="utf-8") as fh:
                 json.dump(rows, fh, ensure_ascii=False, default=str, indent=2)
 
@@ -809,79 +877,117 @@ def clear_attendance_dashboard():
                 backup_path.unlink()
             except OSError:
                 pass
-
-        raise HTTPException(status_code=500, detail=f"Could not clear attendance: {exc}")
+        raise exc
     finally:
         if conn:
             conn.close()
 
-@app.post("/api/attendance/restore-latest-backup")
 
-def restore_latest_attendance_backup():
+@app.post("/api/attendance/clear-dashboard")
+
+async def clear_attendance_dashboard():
+    """Back up all attendance rows to JSON, clear attendance history safely under lock, and notify WS clients."""
+    try:
+        async with ATTENDANCE_PROCESS_LOCK:
+            result = await asyncio.to_thread(_clear_attendance_dashboard_sync)
+        await manager.broadcast({
+            "event": "ATTENDANCE_UPDATE",
+            "action": "dashboard_cleared",
+            "logs": [],
+            "event_time_ist": format_timestamp(get_current_ist()),
+        })
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not clear attendance: {exc}")
+
+
+def _restore_latest_attendance_backup_sync() -> dict:
     backups = sorted(BACKUPS_DIR.glob("attendance_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not backups:
         raise HTTPException(status_code=404, detail="No attendance backup is available.")
 
+    rows = json.loads(backups[0].read_text(encoding="utf-8"))
+    if not isinstance(rows, list):
+        raise ValueError("Backup format is invalid.")
+
+    conn = get_db_connection()
+
     try:
-        rows = json.loads(backups[0].read_text(encoding="utf-8"))
-        if not isinstance(rows, list):
-            raise ValueError("Backup format is invalid.")
+        conn.begin()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM attendance")
 
-        conn = get_db_connection()
-
-        try:
-            conn.begin()
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM attendance")
-
-                for row in reversed(rows):
-                    cur.execute("""
-
-                        INSERT INTO attendance
-
-                        (id, user_id, name, camera_id, photo_url, live_photo_url,
-
-                         registered_photo_url, similarity_score, login_time, logout_time,
-
-                         duration, status)
-
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-
-                    """, (
-                        row.get("id"), row.get("user_id", "UNKNOWN"), row.get("name", "Unknown"),
-                        row.get("camera_id", "SYSTEM_CAM"), row.get("photo_url", ""),
-                        row.get("live_photo_url", ""), row.get("registered_photo_url", ""),
-                        row.get("similarity_score", "-"), row.get("login_time", ""),
-                        row.get("logout_time", "-"), row.get("duration", "-"),
-                        row.get("status", "UNKNOWN")
-                    ))
-
+            for row in reversed(rows):
                 cur.execute("""
 
-                    SELECT id, user_id, name, camera_id, photo_url, live_photo_url,
+                    INSERT INTO attendance
 
-                           registered_photo_url, similarity_score, login_time, logout_time,
+                    (id, user_id, name, camera_id, photo_url, live_photo_url,
 
-                           duration, status
+                     registered_photo_url, similarity_score, login_time, logout_time,
 
-                    FROM attendance ORDER BY id DESC
+                     duration, status)
 
-                """)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 
-                restored = cur.fetchall() or []
-            conn.commit()
+                """, (
+                    row.get("id"), row.get("user_id", "UNKNOWN"), row.get("name", "Unknown"),
+                    row.get("camera_id", "SYSTEM_CAM"), row.get("photo_url", ""),
+                    row.get("live_photo_url", ""), row.get("registered_photo_url", ""),
+                    row.get("similarity_score", "-"), row.get("login_time", ""),
+                    row.get("logout_time", "-"), row.get("duration", "-"),
+                    row.get("status", "UNKNOWN")
+                ))
+
+            cur.execute("""
+
+                SELECT id, user_id, name, camera_id, photo_url, live_photo_url,
+
+                       registered_photo_url, similarity_score, login_time, logout_time,
+
+                       duration, status
+
+                FROM attendance ORDER BY id DESC LIMIT 1000
+
+            """)
+
+            restored = cur.fetchall() or []
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
         except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
+            pass
+        raise
+    finally:
+        conn.close()
 
-        attendance_records[:] = restored
-        sync_typesense_index()
-        return {"status": "success", "message": f"Restored {len(restored)} attendance records from {backups[0].name}.", "count": len(restored)}
+    attendance_records[:] = restored
+    sync_typesense_index()
+    return {
+        "status": "success",
+        "message": f"Restored {len(restored)} attendance records from {backups[0].name}.",
+        "count": len(restored),
+        "logs": restored,
+    }
+
+
+@app.post("/api/attendance/restore-latest-backup")
+
+async def restore_latest_attendance_backup():
+    try:
+        async with ATTENDANCE_PROCESS_LOCK:
+            res = await asyncio.to_thread(_restore_latest_attendance_backup_sync)
+        logs = res.pop("logs", [])
+        await manager.broadcast({
+            "event": "ATTENDANCE_UPDATE",
+            "action": "backup_restored",
+            "logs": logs,
+            "event_time_ist": format_timestamp(get_current_ist()),
+        })
+        return res
     except HTTPException:
         raise
     except Exception as exc:
@@ -1134,7 +1240,7 @@ async def process_attendance(
             "threshold": RECOGNITION_THRESHOLD,
             "search_engine": search_engine,
             "event_time_ist": event_time_ist,
-            "live_photo_url": live_photo_url or REGISTERED_USERS.get(user_id, {}).get("photo_url", ""),
+            "live_photo_url": live_photo_url or get_registered_users_snapshot().get(user_id, {}).get("photo_url", ""),
             "record_id": target_record.get("id") if isinstance(target_record, dict) else None,
         }
         RECENT_CAMERA_DETECTIONS.insert(0, detection_event)

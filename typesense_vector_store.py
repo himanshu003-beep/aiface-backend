@@ -294,7 +294,7 @@ class TypesenseVectorStore:
     ) -> Optional[Dict[str, Any]]:
         """Return the best still-active employee match using Typesense cosine search."""
         self.ensure_collection()
-        k = min(100, max(10, len(active_employee_ids) * 4))
+        k = min(250, max(20, len(active_employee_ids) * 6))
         for hit in self._search_vector_hits(self.collection, incoming_embedding, k):
             document = hit.get("document") or {}
             emp_id = str(document.get("emp_id", ""))

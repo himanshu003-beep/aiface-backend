@@ -2,9 +2,9 @@
 
 FastAPI backend for the AIFace facial recognition attendance platform (`http://127.0.0.1:8000`, Swagger UI at `/docs`).
 
-- **Inference:** `MTCNN` + `InceptionResnetV1` (`vggface2`, 512-D embeddings) under `GPU_MODEL_LOCK`
-- **Vector Search:** 100% Typesense (`employee_face_embeddings`, `unknown_visitor_embeddings`, cosine threshold `0.90`)
-- **Database:** MySQL 8.0 (`employees`, `attendance`) via `PooledDB`
+- **Fast Inference & Liveness Gate:** `MiniFASNetV2` ONNX CPU (`2.7x` passive anti-spoofing) + `MTCNN` + `InceptionResnetV1` (`vggface2`, 512-D embeddings) under `GPU_MODEL_LOCK`
+- **Vector Search:** 100% Typesense (`employee_face_embeddings`, `unknown_visitor_embeddings`, cosine threshold `0.90`, no NumPy fallback)
+- **Database:** MySQL 8.0 (`employees`, `attendance`, `security_events`) via `PooledDB`
 - **Streaming & Realtime:** `POST /api/stream/frame`, `GET /api/stream/frame/{camera_id}`, `WS /ws/attendance`
 
 ## Quick Start

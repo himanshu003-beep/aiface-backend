@@ -463,6 +463,84 @@ class TestLivenessDiagnosticsAndSequenceIntegrity(unittest.TestCase):
         self.assertNotIn("/9j/", joined)
         self.assertNotIn("embedding", joined)
 
+    def test_validate_face_handles_corrupt_bytes_without_500(self):
+        res = asyncio.run(
+            backend_main.validate_registration_face(
+                _make_upload("picture.jpeg", b"corrupted-not-an-image-payload")
+            )
+        )
+        if isinstance(res, JSONResponse):
+            self.assertNotEqual(res.status_code, 500)
+            body = json.loads(res.body.decode("utf-8"))
+        else:
+            body = res
+        self.assertFalse(body["valid"])
+        self.assertFalse(body["face_detected"])
+        self.assertIn("reason", body)
+
+    def test_laptop_logout_gate_enforces_logout_only_and_ist_epoch(self):
+        import attendance_core as ac
+        from datetime import datetime
+
+        action, _logs, rec = ac.record_attendance_strict(
+            user_id="Emp_02",
+            name="Test",
+            camera_id="LAPTOP_LOGOUT_CAM",
+            camera_type="LOGIN",
+            live_photo_url="",
+            score=0.95,
+            classification="REGISTERED",
+        )
+        self.assertEqual(action, "illegal_gate_operation")
+        self.assertIsNone(rec)
+
+        ist_str = ac.format_timestamp(datetime.fromtimestamp(1796886547, ac.IST))
+        self.assertEqual(ist_str, "2026-12-10 12:39:07")
+
+    def test_register_employee_rolls_back_on_typesense_failure(self):
+        from PIL import Image
+        fake_emb = np.ones(512, dtype=np.float32)
+        fake_emb /= np.linalg.norm(fake_emb)
+        fake_pil = Image.new("RGB", (160, 160), (120, 120, 120))
+        jpg = _make_jpeg_bytes()
+
+        executed_sql = []
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, sql, params=None):
+                executed_sql.append((sql.strip(), params))
+
+            def fetchone(self):
+                return None
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def close(self):
+                pass
+
+        with patch.object(backend_main, "get_db_connection", return_value=FakeConn()), \
+             patch.object(backend_main, "extract_canonical_face_embedding_sync", return_value=(fake_emb, fake_pil)), \
+             patch.object(backend_main, "sync_employee_to_typesense", return_value={"enabled": True, "synced": False, "count": 0}):
+            resp = asyncio.run(
+                backend_main.register_employee(
+                    emp_id="Temp_Rollback_99",
+                    name="Rollback Check",
+                    files=[_make_upload("shot.jpg", jpg)],
+                )
+            )
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertNotIn("Temp_Rollback_99", backend_main.REGISTERED_USERS)
+        self.assertTrue(any("DELETE FROM employees" in sql for sql, _ in executed_sql))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
