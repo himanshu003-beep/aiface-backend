@@ -57,6 +57,18 @@ class LivenessConfig:
     spoof_cooldown_seconds: float
     ort_intra_threads: int
     max_events_history: int
+    enable_diagnostic_logging: bool
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def load_liveness_config(base_dir: Path) -> LivenessConfig:
@@ -104,4 +116,5 @@ def load_liveness_config(base_dir: Path) -> LivenessConfig:
         ),
         ort_intra_threads=_env_int("LIVENESS_ORT_INTRA_THREADS", 2, 1, 12),
         max_events_history=_env_int("LIVENESS_MAX_EVENTS_HISTORY", 100, 10, 500),
+        enable_diagnostic_logging=_env_bool("LIVENESS_DIAGNOSTIC_LOG", True),
     )

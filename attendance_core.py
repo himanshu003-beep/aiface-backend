@@ -311,6 +311,10 @@ def evaluate_liveness_sequence_sync(
     *,
     is_context_crop: bool = False,
     sequence_started_at: Optional[float] = None,
+    sequence_id: str = "",
+    track_id: str = "",
+    camera_id: str = "",
+    frame_timestamps: Optional[List[float]] = None,
 ) -> LivenessEvaluation:
     """Evaluate a multi-frame video sequence synchronously on CPU ONNXRuntime."""
     detector_fn = None if is_context_crop else _detect_face_box_for_liveness
@@ -319,6 +323,10 @@ def evaluate_liveness_sequence_sync(
         is_context_crop=is_context_crop,
         sequence_started_at=sequence_started_at,
         face_box_detector=detector_fn,
+        sequence_id=sequence_id,
+        track_id=track_id,
+        camera_id=camera_id,
+        frame_timestamps=frame_timestamps,
     )
 
 

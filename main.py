@@ -900,6 +900,8 @@ async def process_attendance(
     track_id: str = Form("face_001"),
     context_cropped: str = Form("false"),
     sequence_started_at: str = Form(""),
+    sequence_id: str = Form(""),
+    frame_timestamps: str = Form(""),
 ):
     try:
         clean_cam = re.sub(r"[^A-Za-z0-9_-]", "", camera_id.strip().upper())[:40] or "SYSTEM_CAM"
@@ -907,6 +909,19 @@ async def process_attendance(
         clean_track = re.sub(r"[^A-Za-z0-9_-]", "", track_id.strip())[:40] or "face_001"
         clear_capture = is_clear.strip().lower() != "false"
         is_ctx_crop = context_cropped.strip().lower() == "true"
+
+        raw_seq_id = sequence_id if isinstance(sequence_id, str) else ""
+        clean_seq_id = re.sub(r"[^A-Za-z0-9_.-]", "", raw_seq_id.strip())[:64]
+
+        parsed_timestamps: Optional[List[float]] = None
+        raw_ts_json = frame_timestamps if isinstance(frame_timestamps, str) else ""
+        if raw_ts_json.strip():
+            try:
+                loaded_ts = json.loads(raw_ts_json)
+                if isinstance(loaded_ts, list) and loaded_ts:
+                    parsed_timestamps = [float(x) for x in loaded_ts[: LIVENESS_CONFIG.max_frames]]
+            except (ValueError, TypeError):
+                parsed_timestamps = None
 
         started_ts: Optional[float] = None
         if sequence_started_at.strip():
@@ -935,6 +950,10 @@ async def process_attendance(
             sequence_bytes,
             is_context_crop=is_ctx_crop,
             sequence_started_at=started_ts,
+            sequence_id=clean_seq_id,
+            track_id=clean_track,
+            camera_id=clean_cam,
+            frame_timestamps=parsed_timestamps,
         )
 
         if liveness.status == LivenessStatus.MODEL_UNAVAILABLE:
@@ -999,6 +1018,7 @@ async def process_attendance(
                 "camera_id": clean_cam,
                 "camera_type": clean_cam_type,
                 "track_id": clean_track,
+                "sequence_id": getattr(liveness, "sequence_id", clean_seq_id),
                 "reason": liveness.reason,
                 "event_time_ist": event_time_ist,
             }
@@ -1030,6 +1050,7 @@ async def process_attendance(
                 "camera_id": clean_cam,
                 "camera_type": clean_cam_type,
                 "track_id": clean_track,
+                "sequence_id": getattr(liveness, "sequence_id", clean_seq_id),
                 "reason": liveness.reason,
                 "event_time_ist": event_time_ist,
             }
@@ -1148,6 +1169,7 @@ async def process_attendance(
             "liveness_status": LivenessStatus.LIVE.value,
             "real_score": round(liveness.real_score, 4),
             "track_id": clean_track,
+            "sequence_id": getattr(liveness, "sequence_id", clean_seq_id),
             "user_id": user_id,
             "name": name,
             "similarity_score": round(score, 4),

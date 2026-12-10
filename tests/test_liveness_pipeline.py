@@ -20,14 +20,16 @@ from liveness.temporal import LivenessEvaluation, TemporalLivenessAnalyzer
 import main as backend_main
 
 
-def _make_jpeg_bytes(width: int = 216, height: int = 216, textured: bool = True) -> bytes:
+def _make_jpeg_bytes(width: int = 216, height: int = 216, textured: bool = True, shift: int = 0) -> bytes:
     img = np.zeros((height, width, 3), dtype=np.uint8)
     if textured:
         ys, xs = np.indices((height, width))
-        pattern = (((xs // 4) + (ys // 4)) % 2) * 180 + 30
+        pattern = ((((xs + shift) // 4) + (ys // 4)) % 2) * 180 + 30
         img[:, :, 0] = pattern
         img[:, :, 1] = np.clip(pattern + 20, 0, 255)
         img[:, :, 2] = np.clip(255 - pattern, 0, 255)
+    elif shift:
+        img[:, :, :] = (40 + shift * 15) % 256
     ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
     assert ok
     return encoded.tobytes()
@@ -121,25 +123,24 @@ class TestTemporalAggregation(unittest.TestCase):
         self.assertEqual(res.status, LivenessStatus.UNCERTAIN)
 
     def test_insufficient_or_blurry_or_stale_sequence_returns_uncertain(self):
-        crisp = _make_jpeg_bytes(textured=True)
-        blurry = _make_jpeg_bytes(textured=False)
+        crisp_seq = [_make_jpeg_bytes(textured=True, shift=i) for i in range(5)]
+        blurry_seq = [_make_jpeg_bytes(textured=False, shift=i + 1) for i in range(5)]
 
-        self.assertEqual(
-            self.analyzer.evaluate_jpeg_sequence([crisp], is_context_crop=True).status,
-            LivenessStatus.UNCERTAIN,
+        res_short = self.analyzer.evaluate_jpeg_sequence([crisp_seq[0]], is_context_crop=True)
+        self.assertEqual(res_short.status, LivenessStatus.UNCERTAIN)
+        self.assertEqual(res_short.preprocessing_status, "rejected_insufficient_frames")
+
+        res_blur = self.analyzer.evaluate_jpeg_sequence(blurry_seq, is_context_crop=True)
+        self.assertEqual(res_blur.status, LivenessStatus.UNCERTAIN)
+        self.assertEqual(res_blur.preprocessing_status, "rejected_low_sharpness_or_crop")
+
+        res_stale = self.analyzer.evaluate_jpeg_sequence(
+            crisp_seq,
+            is_context_crop=True,
+            sequence_started_at=time.time() - 60.0,
         )
-        self.assertEqual(
-            self.analyzer.evaluate_jpeg_sequence([blurry] * 5, is_context_crop=True).status,
-            LivenessStatus.UNCERTAIN,
-        )
-        self.assertEqual(
-            self.analyzer.evaluate_jpeg_sequence(
-                [crisp] * 5,
-                is_context_crop=True,
-                sequence_started_at=time.time() - 60.0,
-            ).status,
-            LivenessStatus.UNCERTAIN,
-        )
+        self.assertEqual(res_stale.status, LivenessStatus.UNCERTAIN)
+        self.assertEqual(res_stale.preprocessing_status, "rejected_stale_sequence")
 
 
 class TestBackendLivenessIntegration(unittest.TestCase):
@@ -328,6 +329,139 @@ class TestBackendLivenessIntegration(unittest.TestCase):
         self.assertEqual(res_live["user_id"], "Emp_01")
         self.assertEqual(res_spoof["status"], "spoof_detected")
         self.assertEqual(res_spoof["liveness_status"], "SPOOF")
+
+    def test_process_attendance_propagates_sequence_id_and_timestamps(self):
+        jpgs = [_make_jpeg_bytes(shift=i) for i in range(5)]
+        t0 = time.time() - 0.5
+        ts_list = [round(t0 + i * 0.05, 4) for i in range(5)]
+        captured_kwargs = {}
+
+        def capture_eval(seq, **kwargs):
+            captured_kwargs.update(kwargs)
+            return LivenessEvaluation(
+                status=LivenessStatus.UNCERTAIN,
+                real_score=0.61,
+                spoof_score=0.39,
+                frames_received=len(seq),
+                frames_evaluated=len(seq),
+                best_frame_index=0,
+                model_version="MiniFASNetV2-2.7x-80x80",
+                reason="Simulated uncertain with diagnostics",
+                per_frame_real_scores=[0.61] * len(seq),
+                sequence_id=kwargs.get("sequence_id", ""),
+            )
+
+        with patch.object(backend_main, "evaluate_liveness_sequence_sync", side_effect=capture_eval), \
+             patch.object(backend_main, "log_security_event", return_value=None):
+            res = asyncio.run(
+                backend_main.process_attendance(
+                    file=_make_upload("face.jpg", jpgs[0]),
+                    frames=[_make_upload(f"f{i}.jpg", p) for i, p in enumerate(jpgs)],
+                    camera_id="OFFICE_RTSP_LOGIN",
+                    camera_type="LOGIN",
+                    is_clear="true",
+                    track_id="track_seq_42",
+                    context_cropped="true",
+                    sequence_started_at=str(t0),
+                    sequence_id="seq_login_0042",
+                    frame_timestamps=json.dumps(ts_list),
+                )
+            )
+        self.assertEqual(captured_kwargs["sequence_id"], "seq_login_0042")
+        self.assertEqual(captured_kwargs["track_id"], "track_seq_42")
+        self.assertEqual(captured_kwargs["camera_id"], "OFFICE_RTSP_LOGIN")
+        self.assertEqual(captured_kwargs["frame_timestamps"], ts_list)
+        self.assertEqual(res["status"], "liveness_uncertain")
+        self.assertEqual(res["sequence_id"], "seq_login_0042")
+
+
+class TestLivenessDiagnosticsAndSequenceIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.base_dir = Path(__file__).resolve().parent.parent
+        self.config = load_liveness_config(self.base_dir)
+        self.engine = MiniFASNetOnnxEngine(self.config)
+        self.analyzer = TemporalLivenessAnalyzer(self.engine, self.config)
+
+    def test_section5_diagnostic_booleans_avg_pass_min_fail(self):
+        # avg=(0.99+0.99+0.99+0.98+0.30)/5 = 0.85 >= 0.70, live_votes=4/5 (80% >= 60%),
+        # min_real=0.30 < 0.45 -> min_real_pass must be False and final decision UNCERTAIN
+        preds = [
+            FrameLivenessPrediction(0.005, 0.99, 0.005, 0.01, 1),
+            FrameLivenessPrediction(0.005, 0.99, 0.005, 0.01, 1),
+            FrameLivenessPrediction(0.005, 0.99, 0.005, 0.01, 1),
+            FrameLivenessPrediction(0.010, 0.98, 0.010, 0.02, 1),
+            FrameLivenessPrediction(0.350, 0.30, 0.350, 0.70, 2),
+        ]
+        res = self.analyzer.aggregate_predictions(
+            preds,
+            frames_received=5,
+            sequence_id="seq_diag_01",
+            fresh_frame_count=5,
+            crisp_frame_count=5,
+        )
+        self.assertEqual(res.status, LivenessStatus.UNCERTAIN)
+        self.assertTrue(res.avg_real_pass)
+        self.assertTrue(res.live_votes_pass)
+        self.assertTrue(res.std_pass)
+        self.assertFalse(res.min_real_pass)
+        self.assertFalse(res.spoof_condition_pass)
+        self.assertEqual(res.live_votes, 4)
+        self.assertEqual(res.sequence_id, "seq_diag_01")
+        self.assertEqual(res.diagnostics.get("final_decision"), "UNCERTAIN")
+
+    def test_duplicate_frozen_frames_rejected_with_diagnostics(self):
+        crisp = _make_jpeg_bytes(textured=True)
+        now = time.time()
+        res = self.analyzer.evaluate_jpeg_sequence(
+            [crisp] * 5,
+            is_context_crop=True,
+            sequence_id="seq_dup_01",
+            track_id="face_dup",
+            camera_id="SYSTEM_CAM",
+            frame_timestamps=[now - 0.3 + i * 0.05 for i in range(5)],
+        )
+        self.assertEqual(res.status, LivenessStatus.UNCERTAIN)
+        self.assertEqual(res.fresh_frame_count, 1)
+        self.assertEqual(res.preprocessing_status, "rejected_duplicate_frames")
+        self.assertEqual(res.sequence_id, "seq_dup_01")
+
+    def test_non_chronological_timestamps_rejected(self):
+        jpgs = [_make_jpeg_bytes(textured=True, shift=i) for i in range(5)]
+        now = time.time()
+        res = self.analyzer.evaluate_jpeg_sequence(
+            jpgs,
+            is_context_crop=True,
+            sequence_id="seq_order_01",
+            track_id="face_order",
+            camera_id="SYSTEM_CAM",
+            frame_timestamps=[now - 0.5, now - 0.3, now - 0.4, now - 0.2, now - 0.1],
+        )
+        self.assertEqual(res.status, LivenessStatus.UNCERTAIN)
+        self.assertEqual(res.preprocessing_status, "rejected_non_chronological")
+        self.assertEqual(res.sequence_id, "seq_order_01")
+
+    def test_structured_diagnostic_log_excludes_biometric_images(self):
+        jpgs = [_make_jpeg_bytes(textured=True, shift=i) for i in range(5)]
+        now = time.time()
+        fake_preds = [FrameLivenessPrediction(0.02, 0.92, 0.06, 0.08, 1) for _ in range(5)]
+        with patch.object(self.engine, "predict_batch", return_value=fake_preds), \
+             self.assertLogs(level="INFO") as cm:
+            res = self.analyzer.evaluate_jpeg_sequence(
+                jpgs,
+                is_context_crop=True,
+                sequence_id="seq_log_01",
+                track_id="face_log",
+                camera_id="OFFICE_RTSP_LOGIN",
+                frame_timestamps=[now - 0.4 + i * 0.05 for i in range(5)],
+            )
+        self.assertEqual(res.status, LivenessStatus.LIVE)
+        diag_lines = [line for line in cm.output if "[LIVENESS DIAG]" in line]
+        self.assertTrue(diag_lines, f"Expected [LIVENESS DIAG] log, got: {cm.output}")
+        joined = "\n".join(diag_lines)
+        self.assertIn("seq_log_01", joined)
+        self.assertIn("OFFICE_RTSP_LOGIN", joined)
+        self.assertNotIn("/9j/", joined)
+        self.assertNotIn("embedding", joined)
 
 
 if __name__ == "__main__":
